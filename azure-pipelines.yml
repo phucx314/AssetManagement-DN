@@ -1,0 +1,84 @@
+# Docker
+# Build and push an image to Azure Container Registry
+# https://docs.microsoft.com/azure/devops/pipelines/languages/docker
+
+# trigger:
+# - main
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  imageName: 'assetbackend'
+  tag: '$(Build.BuildId)'
+  serviceName: 'AzureRM-Connection'
+  dockerContext: '$(Build.SourcesDirectory)/src/backend'
+  dockerfilePath: '$(Build.SourcesDirectory)/src/backend/Dockerfile'
+  ACR_USERNAME: ''
+  ACR_PASSWORD: ''
+  ACR_LOGIN: ''
+
+stages:
+- stage: Test
+  jobs:
+  - job: RunUnitTest
+    steps:
+      - task: DotNetCoreCLI@2
+        inputs:
+          command: 'test'
+          projects: 'src/backend/Test/Test.csproj'
+          arguments: >
+            /p:CollectCoverage=true
+            /p:CoverletOutputFormat=cobertura
+            /p:CoverletOutput=./TestResults/coverage/
+            /p:Exclude="[StackExchange.Redis]*"
+      - task: PublishCodeCoverageResults@2
+        displayName: 'Publish .NET code coverage'
+        inputs:
+          summaryFileLocation: '$(System.DefaultWorkingDirectory)/**/TestResults/coverage/coverage.cobertura.xml'
+- stage: BuildAndPush
+  jobs:
+  - job: DockerBuild
+    steps:
+    - checkout: self
+    - task: Bash@3
+      displayName: 'Docker Login with ACR Token'
+      inputs:
+        targetType: 'inline'
+        script: |
+          echo "Logging in to ACR using token..."
+          echo $(ACR_PASSWORD) | docker login $(ACR_LOGIN) -u $(ACR_USERNAME) --password-stdin
+
+    - task: Bash@3
+      displayName: 'Build and Push Docker Image'
+      inputs:
+        targetType: 'inline'
+        script: |
+          IMAGE_NAME=$(ACR_LOGIN)/$(imageName):$(tag)
+          echo "Building $IMAGE_NAME"
+          docker build -t $IMAGE_NAME -f $(dockerfilePath) $(dockerContext)
+
+          echo "Pushing $IMAGE_NAME"
+          docker push $IMAGE_NAME
+
+    - script: docker logout $(ACR_LOGIN)
+      displayName: 'Logout from ACR'
+- stage: Deploy
+  dependsOn: BuildAndPush
+  jobs:
+  - deployment: DeployWebApp
+    displayName: 'Deploy to Azure Web App'
+    environment: 'production'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: AzureRmWebAppDeployment@4
+            displayName: 'Deploy container to Azure Web App'
+            inputs:
+              azureSubscription: '$(serviceName)'
+              appType: 'webAppContainer' 
+              WebAppName: 'assetdn-backend'
+              DockerImageTag: '$(tag)'
+              DockerNamespace: '$(ACR_LOGIN)'
+              DockerRepository: '$(imageName)'
